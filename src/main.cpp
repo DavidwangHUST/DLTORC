@@ -177,7 +177,7 @@ int main(){
 	printSpaceTimeHeader(data,data->output);
     printDropletGlobalHeader(data,data->dropletGlobalOutput);
 //	printGlobalHeader(data);
-	printSpaceTimeOutput(tNow, &y, data->output, data);
+	printSpaceTimeOutputNew(tNow, ydata, data->output, data);
 	printSpaceTimeOutput(tNow, &y, data->gridOutput, data);
     printDropletGlobalOutput(data,data->dropletGlobalOutput,tNow);
 

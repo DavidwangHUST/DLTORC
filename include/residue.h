@@ -110,7 +110,7 @@ int fun(double t,
 
 void getR(N_Vector y, UserData data);
 void getR(double* ydata, UserData data);
-void printSpaceTimeHeader(UserData data, FILE* output );
+void printSpaceTimeHeader(UserData data, FILE* output);
 void printSpaceTimeOutput(double t, N_Vector* y, FILE* output, UserData data);
 void printSpaceTimeOutput(double t, double* ydata, FILE* output, UserData data);
 void printSpaceTimeRates(double t, N_Vector ydot, UserData data);

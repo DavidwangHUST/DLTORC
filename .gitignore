@@ -6,3 +6,32 @@
 build/
 build1/
 cmake-build-*/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Compiled solver binaries
+TORCCVODE
+TORCCVODE_*
+
+# Generated simulation output
+debugYdata.dat
+dropletGlobalOuput.dat
+globalOutput.dat
+grid.dat
+output.dat
+test.dat
+test1.dat
+
+# Generated numerical and analysis data
+*.npy
+*.xlsx
+*.csv
+
+# some other folders
+NO_addition_folder/
+post_processing_folder/
+surface_iter_test_combustion/
+surface_iter_test_combustion_dir2/
+bug_test_dir/

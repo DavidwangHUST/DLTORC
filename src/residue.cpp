@@ -2155,8 +2155,6 @@ int fun(double t,
 	return(0);
 }
 
-
-
 int funNew(double t,
         N_Vector y,
         N_Vector ydot,
@@ -2392,7 +2390,7 @@ int funNew(double t,
             Cvb=gas->cv_mass();       	//J/kg/K
             // data->gas->getNetProductionRates(wdot); //kmol/m^3
 
-            if (data->rxn == 0 || gasR(gasII) > (data->Rd + 0.95 * data->domainLength)){
+            if (data->rxn == 0){
                 for (size_t k = 1; k <= nsp; k++)
                 {
                     wdot(k) = 0.0;
@@ -2909,10 +2907,35 @@ void printDropletGlobalOutput(UserData data,FILE* output,double t){
 }
 
 
+// Volumetric chemical heat release rate [W/m^3], positive when exothermic.
+// Matches the chemical source in funNew: HRR = -sum_k(wdot_k * h_k).
+static double gasHeatReleaseRate(UserData data, double* ydata, size_t gridPoint)
+{
+	if (data->rxn == 0) {
+		return 0.0;
+	}
+
+	setGas(data, ydata, gridPoint);
+
+	const size_t nsp = data->nsp;
+	// Names avoid the wdot()/enthalpy() macros in macros.h.
+	std::vector<double> netRates(nsp);
+	std::vector<double> enthalpyRT(nsp);
+	gas->getNetProductionRates(netRates.data());    // kmol/m^3/s
+	gas->getEnthalpy_RT(enthalpyRT.data());         // h/(RT), unitless
+
+	double sum = 0.0;
+	for (size_t k = 0; k < nsp; ++k) {
+		sum += netRates[k] * enthalpyRT[k];
+	}
+	sum *= Cantera::GasConstant * T(gridPoint);    // W/m^3
+	return -sum;
+}
+
 void printSpaceTimeHeader(UserData data, FILE* output)
 {
 	fprintf((output), "%15s\t","#1");
-	for (size_t k = 1; k <=data->nvar+2; k++) {
+	for (size_t k = 1; k <= data->nvar + 3; k++) {
 		fprintf((output), "%15lu\t",k+1);
 	}
 	fprintf((output), "\n");
@@ -2922,7 +2945,7 @@ void printSpaceTimeHeader(UserData data, FILE* output)
 	for (size_t k = 1; k <=data->nsp; k++) {
 		fprintf((output), "%15s\t",gas->speciesName(k-1).c_str());
 	}
-	fprintf((output), "%15s\n","Pressure(Pa)");
+	fprintf((output), "%15s\t%15s\n","Pressure(Pa)","HRR(W/m3)");
 }
 
 void printSpaceTimeOutput(double t, N_Vector* y, FILE* output, UserData data)
@@ -3003,6 +3026,7 @@ void printSpaceTimeOutputNew(double t,double* ydata,FILE* output,UserData data){
         for (size_t j = 0; j < data->nvar; j++) {
             fprintf(output, "%15.6e\t",ydata[j+i*data->nvar]);
         }
+        fprintf(output, "%15.6e\t", 0.0); // no gas-phase chemistry in the liquid
         fprintf(output,"\n");
     }
 
@@ -3014,6 +3038,7 @@ void printSpaceTimeOutputNew(double t,double* ydata,FILE* output,UserData data){
         for (size_t j = 0; j < data->nvar; j++) {
             fprintf(output, "%15.6e\t",ydata[j+(i-1)*data->nvar]);
         }
+        fprintf(output, "%15.6e\t", gasHeatReleaseRate(data, ydata, i));
         fprintf(output,"\n");
     }
 
@@ -3315,7 +3340,7 @@ void getR(double* ydata, UserData data){
 
 void getRNew(double* ydata, UserData data){
     //DEBUG
-    debugYdata(ydata,data) ;
+    // debugYdata(ydata,data) ;
 
     //TODO: Needs testing
     double  *psidata;

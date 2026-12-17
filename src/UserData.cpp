@@ -1,4 +1,6 @@
 #include "UserData.h"
+#include "FrozenChemistry.h"
+#include <cmath>
 #include "parse.h"
 
 #ifndef GSL_DEF
@@ -18,6 +20,7 @@ void freeUserData(UserData data){
     // free global vars
 #pragma omp parallel default(none)
     {
+        releaseCellReactor(); // the reactor borrows this worker's gas
         if(trmix) {
             delete trmix;
             trmix = nullptr;
@@ -108,13 +111,15 @@ void freeUserData(UserData data){
 //            printf("Left Ghost Cell Array deleted from Memory!\n");
 //        }
 
+        delete[] data->gasFaceFlux;
+        delete[] data->Rdata;
         if(data->interfaceLiquidCellArr!=NULL){
-            delete data->interfaceLiquidCellArr;
+            delete[] data->interfaceLiquidCellArr;
             printf("Interface Liquid Cell Array deleted from Memory!\n");
         }
 
         if(data->interfaceGasCellArr!=NULL){
-            delete data->interfaceGasCellArr;
+            delete[] data->interfaceGasCellArr;
             printf("Interface Gas Cell Array deleted from Memory!\n");
         }
 
@@ -262,11 +267,16 @@ UserData allocateUserData(FILE *input){
 
 	ier=parseNumber<int>   (input, "rxn"	, MAXBUFLEN,
 			&data->rxn);
-	if(ier==-1 && data->rxn!=0 && data->rxn!=1){
+    if(ier==-1 || (data->rxn!=0 && data->rxn!=1)){
 		printf("rxn can either be 0 or 1!\n");
 		return(NULL);
 	}
-    
+    parseNumber<int>(input, "frozenChemistry", MAXBUFLEN, &data->frozenChemistry);
+    if (data->frozenChemistry != 0 && data->frozenChemistry != 1) {
+        printf("frozenChemistry must be 0 or 1!\n");
+        return NULL;
+    }
+
     // if(data->heatType == 0){
 	//     ier=parseNumber<double>(input, "ignTime", MAXBUFLEN, &data->ignTime);
 	//     if(ier==-1){
@@ -351,7 +361,7 @@ UserData allocateUserData(FILE *input){
 	ier=parseNumber<double>(input, "gridOffset", MAXBUFLEN, &data->gridOffset);
 
 	ier=parseNumber<int>   (input, "nSaves"	, MAXBUFLEN, &data->nSaves);
-	if(data->nSaves<0 ){
+    if (data->nSaves <= 0) {
 		printf("nSaves must be greater than 0!\n");
 		return(NULL);
 	}
@@ -412,6 +422,30 @@ UserData allocateUserData(FILE *input){
 			&data->finalTime);
     ier=parseNumber<double>   (input, "deltaT"	, MAXBUFLEN,
                                &data->deltaT);
+    if (data->frozenChemistry) {
+        if (ier != 0 || !std::isfinite(data->deltaT) || data->deltaT <= 0.0 ||
+            !std::isfinite(data->finalTime) || data->finalTime < 0.0) {
+            printf("Frozen chemistry requires deltaT > 0 and finalTime >= 0.\n");
+            return NULL;
+        }
+        if (!data->constantPressure || data->dPdt != 0.0 || data->adaptiveGrid ||
+            data->metric != 2 || data->npts < 3 || data->nlpts < 2) {
+            printf("Frozen mode requires constantPressure=1, dPdt=0, adaptiveGrid=0, "
+                   "metric=2 and at least 3 gas / 2 liquid points.\n");
+            return NULL;
+        }
+    }
+
+    // Establish the team before constructing thread-local gas and transport objects.
+    parseNumber<int>(input, "nThreads", MAXBUFLEN, &data->nThreads);
+    if (data->nThreads < 0) {
+        printf("nThreads must be non-negative!\n");
+        return NULL;
+    }
+    omp_set_dynamic(0);
+    if (data->nThreads == 0) data->nThreads = omp_get_max_threads();
+    omp_set_num_threads(data->nThreads);
+
 	ier=parseNumber<double>   (input, "relativeTolerance"	, MAXBUFLEN,
 			&data->relativeTolerance);
 	ier=parseNumber<double>   (input, "radiusTolerance"	, MAXBUFLEN,
@@ -520,16 +554,11 @@ UserData allocateUserData(FILE *input){
     }else{
         strcpy(data->model,chem);
         int succeed = 0;
-        size_t nsp_temp = 0;
-#pragma omp parallel default(none) shared(chem, nsp_temp) reduction(+:succeed)
+#pragma omp parallel default(none) shared(chem) reduction(+:succeed)
         {
             try {
                 if (!gas) {
                     gas = new Cantera::IdealGasMix(chem);
-                }
-                #pragma omp single
-                {
-                    nsp_temp = gas->nSpecies();
                 }
             } catch (Cantera::CanteraError &err) {
                 printf("Error:\n");
@@ -540,7 +569,7 @@ UserData allocateUserData(FILE *input){
         if(succeed != 0) {
             return(NULL);
         }
-        data->nsp = nsp_temp; //assign no: of species (outside parallel region)
+        data->nsp = gas->nSpecies();
     }
 
 
@@ -758,12 +787,6 @@ UserData allocateUserData(FILE *input){
 	// 	}
     // }
 
-	ier=parseNumber<int>   (input, "nThreads"	, MAXBUFLEN, &data->nThreads);
-	if(data->nThreads<0 ){
-		printf("nThreads must be greater than 0!\n");
-		return(NULL);
-	}
-
 	data->k_bath=BathGasIndex(data);
 	data->k_oxidizer=oxidizerIndex(data);
 	data->k_OH=OHIndex(data);
@@ -810,6 +833,7 @@ UserData allocateUserData(FILE *input){
 		data->neq=data->nvar*data->npts;
 	}
 
+    data->gasFaceFlux = new double[data->npts * data->nsp];
 	data->output=fopen("output.dat","w");
 	data->globalOutput=fopen("globalOutput.dat","w");
 	data->gridOutput=fopen("grid.dat","w");
@@ -1113,6 +1137,8 @@ void setSaneDefaults(UserData data){
 	data->Rd=2.0e-4;
 	data->dropII=0;
 	data->rxn=0;
+    data->frozenChemistry = 0;
+    data->frozenSources = nullptr;
     data->deltaT=1.0e-4;
     data->flagSolveInterfaceProblem= true;
 }

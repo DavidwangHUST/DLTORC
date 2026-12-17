@@ -8,6 +8,10 @@
 */
 
 #include "UserData.h"
+#include "FrozenChemistry.h"
+#include <cmath>
+#include <limits>
+#include <stdexcept>
 #include "solution.h"
 #include "residue.h"
 #include "macros.h"
@@ -52,29 +56,34 @@ N_Vector make_vec(size_t n);
 
 int main(){
 
-  	FILE *input;input=fopen("input.dat","r");
-  	UserData data;
-      data=NULL;
-      data=allocateUserData(input);
-	fclose(input);
-	data->clockStart=get_wall_time();
-
-	if(data==NULL){
-		printf("check input file!\n");
-  		freeUserData(data);
-		return(-1);
-	}
-
-    omp_set_dynamic(0);
-    if (data->nThreads > 0) {
-        omp_set_num_threads(data->nThreads);
+    FILE* input = fopen("input.dat", "r");
+    if (!input) {
+        perror("input.dat");
+        return 1;
     }
-	long int ier,mu,ml,count,netf,ncfn,njevals,nrevals;
+    UserData data = allocateUserData(input);
+    fclose(input);
+    if (!data) {
+        fprintf(stderr, "Check input.dat.\n");
+        return 1;
+    }
+    data->clockStart = get_wall_time();
+    const bool frozen = data->frozenChemistry != 0;
+    if (frozen && data->printYdot) {
+        fprintf(stderr, "printYdot calls the legacy RHS. Set printYdot=0 for frozen chemistry.\n");
+        freeUserData(data);
+        return 1;
+    }
+    printf("Chemistry mode: %s, rxn=%d, threads=%d\n",
+           frozen ? "frozen" : "coupled", data->rxn, data->nThreads);
+    int ier;
+    long int mu,ml,count,netf,ncfn,njevals,nrevals;
 	realtype tNow,*atolvdata,*constraintsdata,finalTime,tolsfac;
 
   	N_Vector y,ydot,atolv,constraints;
   	y=ydot=atolv=constraints=NULL;
  	ier=allocateSolution(data->neq,data->nThreads,&y,&ydot,&atolv,&constraints);
+    if (ier != 0) return 1;
 	ier=setInitialCondition(&y,&ydot,data);
 	if(ier==-1)return(-1);
 	tNow=data->tNow;
@@ -84,11 +93,14 @@ int main(){
 	double* ydotdata;
   	ydata    = N_VGetArrayPointer_OpenMP(y);
   	ydotdata = N_VGetArrayPointer_OpenMP(ydot);
-      double deltaT = data->deltaT;
+    const double deltaT = data->deltaT;
+    const double startTime = tNow;
+    std::vector<double> sources;
 
 //	void *mem;mem=NULL;mem = CVodeCreate(CV_BDF, CV_NEWTON);
 //    void *mem;mem=NULL;mem = CVodeCreate(CV_BDF,CV_NEWTON);
     void *memCVODE;memCVODE=NULL;memCVODE = CVodeCreate(CV_BDF,CV_NEWTON);
+    if (check_flag(memCVODE, "CVodeCreate", 0)) return 1;
 	// void *memCVODE;mem=NULL;mem = CVodeCreate(CV_ADAMS, CV_FUNCTIONAL);
 
    ier = CVodeSetUserData(memCVODE, data);
@@ -124,16 +136,19 @@ int main(){
   	mu = 2*data->nvar; ml = mu;
 	SUNMatrix A; A=NULL;
 	A=SUNBandMatrix(data->neq,mu,ml,mu+ml);
+    if (check_flag(A, "SUNBandMatrix", 0)) return 1;
 //    A = SUNBandMatrix(data->neq,mu,ml);
 	SUNLinearSolver LS; LS=NULL;
 	//LS=SUNBandLinearSolver(y,A);
 	LS=SUNLapackBand(y,A);
+    if (check_flag(LS, "SUNLapackBand", 0)) return 1;
 
 //	printf("CVODE memory: %p\n", memCVODE);
 //	printf("SUNMatrix A: %p\n", A);
 //	printf("SUNLinearSolver LS: %p\n", LS);
 
 	ier=CVDlsSetLinearSolver(memCVODE,LS,A);
+    if (check_flag(&ier, "CVDlsSetLinearSolver", 1)) return 1;
 //    ier = CVodeSetLinearSolver(memCVODE,LS,A);
 
    ier=CVodeSetStabLimDet(memCVODE, SUNTRUE);
@@ -183,8 +198,15 @@ int main(){
 
 	if(!data->dryRun){
 		count=0;
-		double dt=1e-08;
-		double t1=0.0e0;
+        double dt = 0.0;
+        double chemistryWall = 0.0, globalWall = 0.0, interfaceWall = 0.0;
+        long int totalSteps = 0, totalJac = 0, totalRhs = 0, totalJacRhs = 0;
+        const double loopStart = get_wall_time();
+        if (!frozen && tNow < finalTime) {
+            // Preserve one-step coupling but cap the last step at the comparison time.
+            ier = CVodeSetStopTime(memCVODE, finalTime);
+            if (check_flag(&ier, "CVodeSetStopTime", 1)) return 1;
+        }
 		double xOld=0.0e0;
 		double x=0.0e0;
 		double dx=0.0e0;
@@ -207,47 +229,69 @@ int main(){
       //double curJac;
       //size_t maxII = 0, maxJJ = 0;
 
-        while (tNow <= finalTime && data->Rd >= (data->initialRd * 0.1)) {
+        while (tNow < finalTime && data->Rd >= (data->initialRd * 0.1)) {
             maxT = maxTemperature(ydata,data);
-            printf("Max temperature in the domain : %.3f [K] \n",maxT);
-			t1=tNow;
-//            isobaricAdvance(ydata,data) ;
-//            isobaricAdvance2(ydata,data);
-
-            //Compute ydot
-//            fun(tNow, y, ydot, data);
-            //Compute spatial coordinates
-//            getR(y, data);
+            printf("Max temperature in the domain : %.3f [K] \n", maxT);
+            const double t1 = tNow;
+            double target = finalTime;
             try {
-                getRNew(ydata,data) ;
+                getRNew(ydata, data);
+                if (frozen) {
+                    if (count == 0) checkFrozenState(data, ydata);
+                    // Anchor endpoints to the start time to avoid accumulated drift.
+                    const double next = std::fma(static_cast<double>(count + 1), deltaT, startTime);
+                    const double fuzz = 16.0 * std::numeric_limits<double>::epsilon() * finalTime;
+                    if (next < finalTime - fuzz) target = next;
+                    dt = target - t1;
+                    if (!(dt > 0.0)) throw std::runtime_error("deltaT too small to advance time");
+                    if (data->rxn) {
+                        const double begin = get_wall_time();
+                        prepareFrozenSources(data, ydata, dt, sources);
+                        chemistryWall += get_wall_time() - begin;
+                    }
+                }
+
+                const double beginGlobal = get_wall_time();
+                if (frozen) {
+                    // The RHS jumps at each new source table. Discard BDF history
+                    // and prevent internal steps from crossing this interval.
+                    ier = CVodeReInit(memCVODE, t1, y);
+                    if (ier != CV_SUCCESS) throw std::runtime_error("CVodeReInit failed");
+                    ier = CVodeSetStopTime(memCVODE, target);
+                    if (ier != CV_SUCCESS) throw std::runtime_error("CVodeSetStopTime failed");
+                }
+                ier = CVode(memCVODE, target, y, &tNow, frozen ? CV_NORMAL : CV_ONE_STEP);
+                globalWall += get_wall_time() - beginGlobal;
+                data->frozenSources = nullptr;
+                if ((ier != CV_SUCCESS && ier != CV_TSTOP_RETURN) || !(tNow > t1)) {
+                    throw std::runtime_error("CVode failed to advance");
+                }
+                if (frozen) {
+                    if (std::abs(tNow - target) >
+                        16.0 * std::numeric_limits<double>::epsilon() * std::abs(target)) {
+                        throw std::runtime_error("CVode did not reach the chemistry endpoint");
+                    }
+                    tNow = target;
+                    checkFrozenState(data, ydata);
+                } else {
+                    dt = tNow - t1;
+                }
+
+                const double beginInterface = get_wall_time();
+                // RHS calls can leave geometry at a Newton trial state.
+                if (frozen) getRNew(ydata, data);
+                updateInterfaceCell(ydata, data, dt);
+                if (frozen) getRNew(ydata, data); // reflect the updated droplet mass
+                interfaceWall += get_wall_time() - beginInterface;
             } catch (const std::exception& e) {
-                fprintf(stderr, "[main] getRNew exception: %s — aborting\n", e.what());
-                freeAtLast(memCVODE,&y,&ydot,&atolv,&constraints,data);
-                return(-1);
+                fprintf(stderr, "[main] step %ld at t=%.16e toward %.16e, flag=%d: %s\n",
+                        count + 1, t1, target, ier, e.what());
+                SUNLinSolFree(LS);
+                SUNMatDestroy(A);
+                freeAtLast(memCVODE, &y, &ydot, &atolv, &constraints, data);
+                return 1;
             }
-            clock_t start_1,end_1;
-            start_1 = clock();
 
-//         ier = CVode(memCVODE, finalTime, y, &tNow, CV_ONE_STEP);
-            ier = CVode(memCVODE, finalTime, y, &tNow, CV_ONE_STEP);
-
-            end_1 = clock();
-  			if(check_flag(&ier, "CVode", 1)){
-				freeAtLast(memCVODE,&y,&ydot,&atolv,&constraints,data);
-		       		return(-1);
-			}
-            printf("Time elapsed for CVode: %f\n",(double)(end_1-start_1)/CLOCKS_PER_SEC);
-
-            dt=tNow-t1;
-
-            //TODO: update the interface gas and liquid array (except R), mdot and dropletMass
-//            updateInterfaceState(ydata,data,dt) ;
-            updateInterfaceCell(ydata,data,dt) ;
-
-            //TODO: only update the droplet mass and radius
-//            updateDropletMass(ydata,data,dt) ;
-
-            // DEBUG
             printf("Interface temperature : %.3f [K] \n",data->interfaceGasCellArr[1]);
             printf("Droplet radius : %.3e [m] \n",data->interfaceGasCellArr[0]);
             printDropletGlobalOutput(data,data->dropletGlobalOutput,tNow);
@@ -358,7 +402,9 @@ int main(){
 			//	}
 			//}
 
-            if(count%data->nSaves==0 && !data->writeEveryRegrid){
+            const bool saveNow = (frozen ? count + 1 : count) % data->nSaves == 0;
+            if ((saveNow && !data->writeEveryRegrid) || tNow >= finalTime ||
+                data->Rd < data->initialRd * 0.1) {
                 printSpaceTimeOutputNew(tNow,ydata,data->output,data);
 //				printSpaceTimeOutput(tNow, &y, data->output, data);
 				//if(data->writeRates){
@@ -391,6 +437,14 @@ int main(){
             ier = CVodeGetNumNonlinSolvConvFails(memCVODE, &ncfn);
             ier = CVDlsGetNumJacEvals(memCVODE, &njevals);
             ier = CVodeGetNumRhsEvals(memCVODE, &nrevals);
+            long int internalSteps = 0, jacRhs = 0;
+            CVodeGetNumSteps(memCVODE, &internalSteps);
+            CVDlsGetNumRhsEvals(memCVODE, &jacRhs);
+            // CVodeReInit restarts these counters. Coupled counters are cumulative.
+            totalSteps  = frozen ? totalSteps  + internalSteps : internalSteps;
+            totalJac    = frozen ? totalJac    + njevals : njevals;
+            totalRhs    = frozen ? totalRhs    + nrevals : nrevals;
+            totalJacRhs = frozen ? totalJacRhs + jacRhs : jacRhs;
             printf("etf = %ld ,"
                    "nlsf= %ld ,"
                    "J=%ld ,"
@@ -407,6 +461,12 @@ int main(){
      		printf("Elapsed CPU Time:        %15.6e s\n",get_cpu_time());
 			printf("---------------------------------------------------------\n\n\n");
 		}
+        printf("RUN_SUMMARY mode=%s rxn=%d time=%.16e outer=%ld internal=%ld "
+               "jac=%ld rhs=%ld jac_rhs=%ld chemistry_s=%.9e global_s=%.9e "
+               "interface_s=%.9e loop_s=%.9e\n",
+               frozen ? "frozen" : "coupled", data->rxn, tNow, count, totalSteps,
+               totalJac, totalRhs, totalJacRhs, chemistryWall, globalWall, interfaceWall,
+               get_wall_time() - loopStart);
 	}
 
 

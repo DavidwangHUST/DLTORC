@@ -303,6 +303,9 @@ typedef struct UserDataTag{
 
 	/*switch for rxn term*/
 	int rxn;
+    double* gasFaceFlux; // reusable npts x nsp transport workspace
+    int frozenChemistry; // 0: instantaneous kinetics, 1: fixed outer intervals
+    const double* frozenSources; // read-only during CVode, same layout as y
     double deltaT;
 
     char model[MAXBUFLEN];

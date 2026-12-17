@@ -12,6 +12,7 @@ transportModel=Mix		#Transport model
 mixtureComposition=NO2:0.1,O2:20.586,N2:77.443	#Mole Fractions!
 dropletComposition=NC7H16
 rxn=1
+frozenChemistry=1        #1=freeze Cantera increments over deltaT, 0=coupled CV_ONE_STEP
 metric=2			#0=planar,1=cylindrical,2=spherical
 ignTime=9e-04			#Time over which energy is supplied in seconds
 QDot=0.0			#Power supplied in units of W/m3

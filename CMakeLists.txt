@@ -51,7 +51,7 @@ set(FMT_INCLUDES ${FMT_DIR}/../include)
 #find_library(COOLPROP_LIB NAMES CoolProp PATHS ${COOLPROP_DIR}/64bit NO_DEFAULT_PATH)
 
 # Search for source files
-file(GLOB SRC ${PROJECT_SOURCE_DIR}/src/*.cpp)
+file(GLOB SRC CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/src/*.cpp)
 
 # Add executable
 add_executable(TORCCVODE ${SRC})

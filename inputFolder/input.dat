@@ -1,0 +1,57 @@
+domainLength=2.50e-03		#in meters
+Rd=50.0e-6               #droplet radius, in meters
+constantPressure=1		#1=isobaric, 0=isochoric
+dPdt=0.0e0			#Units: Pa/s
+problemType=2			#0=heatsource to ignite(premix),1=premix, 2=custom initial condition
+reflectProblem=0		#If 1, the initial conditions are reflected across the center of the domain. Useful for spherically imploding flames for instance.
+mdot=0.0
+initialTemperature=1200.0	#in Kelvin
+initialPressure=20.0		#in atmospheres
+chemistryFile=./NOx_NC7_IC8_red.xml
+transportModel=Mix		#Transport model
+mixtureComposition=O2:1.0,N2:3.76	#Mole Fractions!
+dropletComposition=NC7H16
+rxn=1
+frozenChemistry=1        #1=freeze Cantera sources over each outer interval, 0=coupled CV_ONE_STEP
+metric=2			#0=planar,1=cylindrical,2=spherical
+ignTime=9e-04			#Time over which energy is supplied in seconds
+QDot=0.0			#Power supplied in units of W/m3
+mixingWidth=0.6e-03		#mixing layer width in m (for diffusion problem)
+shift=2e-03 	#shift of mixing layer into domain (for diffusion problem)
+firstRadius=0.0
+dirichletInner=0		#Boundary conditions for scalars (T,Y)
+dirichletOuter=1
+wallTemperature=1200.0
+adaptiveGrid=0
+moveGrid=0
+Rg=40
+gridOffset=0
+gasBasePts=1001
+liquidBasePts=101
+gridDensitySlope=70.0e0
+fineGridHalfWidth=8e-03
+gridRefinement=1000.0e0
+leftRefineFactor=0.01
+rightRefineFactor=0.01
+refineLeft=1
+refineRight=1
+position=0.0
+isotherm=1500.0
+nSaves=20            	#Save solution every nSaves timesteps
+writeEveryRegrid=0
+writeRates=0
+relativeTolerance=1e-03
+radiusTolerance=1e-06		#absolute tolerance for radius
+temperatureTolerance=1e-06
+pressureTolerance=1e-06
+massFractionTolerance=1e-09
+bathGasTolerance=1e-06
+finalTime=1.0			#in seconds
+deltaT=1.0e-7
+initialShrinking=0.1    #first frozen interval is 1e-8 s, then doubles up to deltaT
+setConstraints=0
+suppressAlg=0
+nThreads=4
+printYdot=0
+printY=0
+dryRun=0

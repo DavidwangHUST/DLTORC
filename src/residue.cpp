@@ -8,6 +8,7 @@
 #endif
 #include "residue.h"
 #include "macros.h"
+#include <algorithm>
 #include <cmath>
 #include <stdio.h>
 #include "timing.hpp"
@@ -294,13 +295,14 @@ void readInitialCondition1(FILE* input,FILE* input1, double* ydata, const size_t
     FILE* output;output=fopen("test.dat","w");
     FILE* output1;output1=fopen("test1.dat","w");
 
-    size_t bufLen=10000;
+    // A row of T, P, radius and 1000+ mass fractions can exceed 10 kB.
+    const size_t bufLen = std::max<size_t>(10000, 32 * (nvar + 1) + 2);
     size_t nRows=0;
     size_t nRows1=0;
     size_t nColumns=nvar+1; //"1" represent spatial coordinate "R"
 
-    char buf[bufLen];
-    char buf1[bufLen];
+    std::vector<char> line(bufLen);
+    char* buf = line.data();
     char comment[1];
     char *ret;
 
@@ -315,7 +317,7 @@ void readInitialCondition1(FILE* input,FILE* input1, double* ydata, const size_t
 
     printf("Initialcondition data nRows: %ld\n", nRows);
 
-    double y[nRows*nColumns];
+    std::vector<double> y(nRows * nColumns);
 //    double yGlobal[(nRows+nRows1)*nColumns];
     size_t i=0;
 
@@ -422,7 +424,7 @@ void readInitialCondition1(FILE* input,FILE* input1, double* ydata, const size_t
     rewind(input1);
     printf("Liquid initialCondition data nRows: %ld\n", nRows1);
 
-    double y1[nRows1*nColumns];
+    std::vector<double> y1(nRows1 * nColumns);
 
     i = 0 ;
     //load y1[] with liquid initialcondition file data
@@ -887,6 +889,7 @@ int setInitialCondition(N_Vector* y,
 //			readInitialCondition(input, ydata, data->nvar, data->npts, data);
             readInitialCondition1(input,input1,ydata,data->nvar,data->nlpts,data->npts,data);
 			fclose(input);
+            fclose(input1);
 		}
 		else{
 			printf("file initialCondition.dat(gas) or initialLiquidCondition.dat(liquid) not found!\n");
@@ -2170,6 +2173,10 @@ int funNew(double t,
     const size_t nlpts = data->nlpts;
     const size_t nsp=data->nsp;
     const size_t k_bath = data->k_bath;
+    if (data->frozenChemistry && data->rxn && !data->frozenSources) {
+        fprintf(stderr, "[funNew] missing chemical sources for this interval\n");
+        return -1;
+    }
 
 //	getR(y, data);
 
@@ -2273,7 +2280,11 @@ int funNew(double t,
 //    getTransport(data, ydata, 1, &rhomhalf,&lambdamhalf,YVmhalf);
 
     // flux variables of size : npts
-    double rhohalf[npts], lambdahalf[npts],YVhalf[npts][nsp],areahalf[npts],areahalfsq[npts];
+    double rhohalf[npts], lambdahalf[npts], areahalf[npts], areahalfsq[npts];
+    double* YVhalf[npts];
+    for (size_t face = 0; face < npts; ++face) {
+        YVhalf[face] = data->gasFaceFlux + face * nsp;
+    }
 
     // handle the first element of each flux variables array
     getInterfaceTransport(data,ydata,&rhohalf[0],&lambdahalf[0],YVhalf[0]) ;
@@ -2342,7 +2353,7 @@ int funNew(double t,
     m,mass,dropletMass,Mdot,mdotIn,rhohalf,lambdahalf,YVhalf,areahalf,areahalfsq ,\
     interfaceYArray)
     {
-        double rho,Cpb, Cvb,  Cp[nsp],   wdot[nsp],   enthalpy[nsp],
+        double rho, Cpb, Cp[nsp], wdot[nsp], enthalpy[nsp],
                 diffTerm,    srcTerm, advTerm,
                 area;
         double sum, sum1;
@@ -2387,27 +2398,23 @@ int funNew(double t,
             setGas(data,ydata,j);
             rho=gas->density();		//kg/m^3
             Cpb=gas->cp_mass();       	//J/kg/K
-            Cvb=gas->cv_mass();       	//J/kg/K
-            // data->gas->getNetProductionRates(wdot); //kmol/m^3
-
-            if (data->rxn == 0){
-                for (size_t k = 1; k <= nsp; k++)
-                {
-                    wdot(k) = 0.0;
+            // Sources already have units K/s and 1/s in frozen mode.
+            // No rate or enthalpy evaluation in Newton or Jacobian probes.
+            const double* frozen = data->frozenSources
+                                 ? data->frozenSources + (j - 1) * data->nvar : nullptr;
+            double chemistryT = ZERO;
+            if (frozen) {
+                chemistryT = frozen[data->nt];
+            } else if (data->rxn) {
+                gas->getNetProductionRates(wdot);
+                gas->getEnthalpy_RT(enthalpy);
+                sum = ZERO;
+                for (size_t k = 1; k <= nsp; ++k) {
+                    sum += wdot(k) * enthalpy(k);
                 }
-            }else{
-                gas->getNetProductionRates(wdot); //kmol/m^3
+                chemistryT = -sum * Cantera::GasConstant * T(j) / (rho * Cpb);
             }
-
-            //DEBUG
-            //if(T(j) > 0.0){
-            //    data->gas->getNetProductionRates(wdot); //kmol/m^3
-            //}else{
-            //    for(size_t specII=0; specII < data->nsp; specII++){
-            //        wdot[specII] = 0.0;
-            //    }
-            //}
-            gas->getEnthalpy_RT(enthalpy);	//unitless
+            // Species heat capacities are needed for diffusive enthalpy flux.
             gas->getCp_R(Cp);			//unitless
 //        area = calc_area(R(j),&m);	        //m^2
             area = calc_area(gasR(gasII),&m);
@@ -2438,242 +2445,47 @@ int funNew(double t,
              * */
 
             //enthalpy formulation:
-            if (j == nlpts + 1) {
-                sum = ZERO;
-                sum1 = ZERO;
-                for (size_t k = 1; k <= nsp; k++) {
-                    sum = sum + wdot(k) * enthalpy(k);
-//		   	 sum1=sum1+(Cp(k)/data->gas->molecularWeight(k-1))
-//		   	      *HALF*(YVphalf(k));
-//                    sum1=sum1+(Cp(k)/gas->molecularWeight(k-1))
-//                              *HALF*(YVmhalf(k)+YVphalf(k));
-                    sum1 = sum1 + (Cp(k) / gas->molecularWeight(k - 1)) *
-                                  HALF * (YVhalf[fluxArrayIndex - 1][k - 1] + YVhalf[fluxArrayIndex][k - 1]);
-                }
-                sum = sum * Cantera::GasConstant * T(j);
-                sum1 = sum1 * Cantera::GasConstant;
-//		    diffTerm  =(( (rhophalf*areaphalfsq*lambdaphalf*(T(j+1)-T(j))/dpsip))
-//                                        /(dpsiav*Cpb) )
-//		    	        -(sum1*area*(cendfp*T(j+1)
-//		    	                    +cendfc*T(j)
-//		    	                    +cendfm*T(j))/Cpb);
-//                diffTerm  =(( (rhophalf*areaphalfsq*lambdaphalf*(T(j+1)-T(j))/dpsip)
-//                              -(rhomhalf*areamhalfsq*lambdamhalf*(T(j)-data->interfaceGasCellArr[1])/dpsim) )
-//                            /(dpsiav*Cpb) )
-//                           -(sum1*area*(cendfp*T(j+1)
-//                                        +cendfc*T(j)
-//                                        +cendfm*data->interfaceGasCellArr[1])/Cpb);
-                diffTerm = (((rhohalf[fluxArrayIndex] * areahalfsq[fluxArrayIndex] * lambdahalf[fluxArrayIndex] *
-                              (T(j + 1) - T(j)) / dpsip)
-                             - (rhohalf[fluxArrayIndex - 1] * areahalfsq[fluxArrayIndex - 1] *
-                                lambdahalf[fluxArrayIndex - 1] * (T(j) - data->interfaceGasCellArr[1]) / dpsim))
-                            / (dpsiav * Cpb))
-                           - (sum1 * area * (cendfp * T(j + 1)
-                                             + cendfc * T(j)
-                                             + cendfm * data->interfaceGasCellArr[1]) / Cpb);
-                //    srcTerm   = (sum-Qdot(&t,&R(j),data,j,ydata)+Qrad(data,ydata,j))/(rho*Cpb);
-                srcTerm = sum / (rho * Cpb);
-                //srcTerm   = (sum-Qdot(&t,&R(j),data,j,ydata))/(rho*Cpb);
-                //advTerm   = (mdotIn*(T(j)-T(j-1))/dpsim);
-                advTerm = Mdot * (T(j) - data->interfaceGasCellArr[1]) / dpsim;
-                Tdot(j) = data->dPdt / (rho * Cpb)
-                          - advTerm
-                          + diffTerm
-                          - srcTerm;
-//            if(!data->dirichletInner) { //neumann inner
-//                Tdot(j - 1) = Tdot(j);
-//            }
-            } else if (j == (nlpts + npts - 1)) {
-                sum = ZERO;
-                sum1 = ZERO;
-                for (size_t k = 1; k <= nsp; k++) {
-                    sum = sum + wdot(k) * enthalpy(k);
-                    sum1 = sum1 + (Cp(k) / gas->molecularWeight(k - 1)) *
-                                  HALF * (YVhalf[fluxArrayIndex - 1][k - 1] + YVhalf[fluxArrayIndex][k - 1]);
-//			sum1=sum1+(Cp(k)/data->gas->molecularWeight(k-1))
-//			     *HALF*(YVmhalf(k));
-                }
-                sum = sum * Cantera::GasConstant * T(j);
-                sum1 = sum1 * Cantera::GasConstant;
-                diffTerm = (((rhohalf[fluxArrayIndex] * areahalfsq[fluxArrayIndex] * lambdahalf[fluxArrayIndex] *
-                              (T(j + 1) - T(j)) / dpsip)
-                             - (rhohalf[fluxArrayIndex - 1] * areahalfsq[fluxArrayIndex - 1] *
-                                lambdahalf[fluxArrayIndex - 1] * (T(j) - T(j - 1)) / dpsim))
-                            / (dpsiav * Cpb))
-                           - (sum1 * area * (cendfp * T(j + 1)
-                                             + cendfc * T(j)
-                                             + cendfm * T(j - 1)) / Cpb);
-//		    diffTerm  =((-(rhomhalf*areamhalfsq*lambdamhalf*(T(j)-T(j-1))/dpsim) )
-//		    	                         /(dpsiav*Cpb) )
-//		    	  -(sum1*area*(cendfp*T(j)
-//		    	              +cendfc*T(j)
-//		    	              +cendfm*T(j-1))/Cpb);
-                //    srcTerm   = (sum-Qdot(&t,&R(j),data,j,ydata)+Qrad(data,ydata,j))/(rho*Cpb);
-                srcTerm = sum / (rho * Cpb);
-                //srcTerm   = (sum-Qdot(&t,&R(j),data,j,ydata))/(rho*Cpb);
-                //    advTerm   = (mdotIn*(T(j)-T(j-1))/dpsim);
-                advTerm = Mdot * (T(j) - T(j - 1)) / dpsim;
-                Tdot(j) = data->dPdt / (rho * Cpb)
-                          - advTerm
-                          + diffTerm
-                          - srcTerm;
-                // Neumann temperature outer BC handled after the parallel loop
-            } else {
-                sum = ZERO;
-                sum1 = ZERO;
-                for (size_t k = 1; k <= nsp; k++) {
-                    sum = sum + wdot(k) * enthalpy(k);
-                    sum1 = sum1 + (Cp(k) / gas->molecularWeight(k - 1))
-                                  * HALF * (YVhalf[fluxArrayIndex - 1][k - 1] + YVhalf[fluxArrayIndex][k - 1]);
-                }
-                sum = sum * Cantera::GasConstant * T(j);
-                sum1 = sum1 * Cantera::GasConstant;
-                diffTerm = (((rhohalf[fluxArrayIndex] * areahalfsq[fluxArrayIndex] * lambdahalf[fluxArrayIndex] *
-                              (T(j + 1) - T(j)) / dpsip)
-                             - (rhohalf[fluxArrayIndex - 1] * areahalfsq[fluxArrayIndex - 1] *
-                                lambdahalf[fluxArrayIndex - 1] * (T(j) - T(j - 1)) / dpsim))
-                            / (dpsiav * Cpb))
-                           - (sum1 * area * (cendfp * T(j + 1)
-                                             + cendfc * T(j)
-                                             + cendfm * T(j - 1)) / Cpb);
-                //    srcTerm   = (sum-Qdot(&t,&R(j),data,j,ydata)+Qrad(data,ydata,j))/(rho*Cpb);
-                //srcTerm   = (sum-Qdot(&t,&R(j),data,j,ydata))/(rho*Cpb);
-                srcTerm = sum / (rho * Cpb);
-                //    advTerm   = (mdotIn*(T(j)-T(j-1))/dpsim);
-                advTerm = Mdot * (T(j) - T(j - 1)) / dpsim;
-                Tdot(j) = data->dPdt / (rho * Cpb)
-                          - advTerm
-                          + diffTerm
-                          - srcTerm;
+            // Only the left state differs in the first gas cell.
+            const bool atInterface = j == nlpts + 1;
+            const double leftT = atInterface ? data->interfaceGasCellArr[1] : T(j - 1);
+            const size_t f = fluxArrayIndex;
+            sum1 = ZERO;
+            for (size_t k = 1; k <= nsp; ++k) {
+                sum1 += (Cp(k) / gas->molecularWeight(k - 1)) *
+                        HALF * (YVhalf[f - 1][k - 1] + YVhalf[f][k - 1]);
             }
+            sum1 *= Cantera::GasConstant;
+            diffTerm = (rhohalf[f] * areahalfsq[f] * lambdahalf[f] *
+                           (T(j + 1) - T(j)) / dpsip
+                        - rhohalf[f - 1] * areahalfsq[f - 1] * lambdahalf[f - 1] *
+                           (T(j) - leftT) / dpsim) / (dpsiav * Cpb)
+                       - sum1 * area * (cendfp * T(j + 1) + cendfc * T(j)
+                                        + cendfm * leftT) / Cpb;
+            advTerm = Mdot * (T(j) - leftT) / dpsim;
+            Tdot(j) = data->dPdt / (rho * Cpb) - advTerm + diffTerm + chemistryT;
 
-            //	//energy formulation:
-            //	tranTerm = Tdot(j);
-            //	sum=ZERO;
-            //	sum1=ZERO;
-            //	sum2=ZERO;
-            //	sum3=ZERO;
-            //	for (k = 1; k <=nsp; k++) {
-            //		energy(k)=enthalpy(k)-ONE;
-            //		sum=sum+wdot(k)*energy(k);
-            //		sum1=sum1+(Cp(k)/data->gas->molecularWeight(k-1))*rho
-            //		     *HALF*(YVmhalf(k)+YVphalf(k));
-            //		sum2=sum2+(YVmhalf(k)/data->gas->molecularWeight(k-1));
-            //		sum3=sum3+(YVphalf(k)/data->gas->molecularWeight(k-1));
-            //	}
-            //	sum=sum*Cantera::GasConstant*T(j);
-            //	sum1=sum1*Cantera::GasConstant;
-            //	diffTerm  =(( (rhophalf*areaphalfsq*lambdaphalf*(T(j+1)-T(j))/dpsip)
-            //		      -(rhomhalf*areamhalfsq*lambdamhalf*(T(j)-T(j-1))/dpsim) )
-            //		     /(dpsiav*Cvb) )
-            //		  -(sum1*area*(cendfp*T(j+1)
-            //		              +cendfc*T(j)
-            //		              +cendfm*T(j-1))/Cvb);
-            //	srcTerm   = (sum-Qdot(&t,&R(j),&data->ignTime,&data->kernelSize,&data->maxQDot))/(rho*Cvb);
-            //	advTerm   = (mdotIn*(T(j)-T(j-1))/dpsim);
-            //	advTerm = advTerm + (Cantera::GasConstant*T(j)*area/Cvb)*((sum3-sum2)/dpsiav);
-            //	Tres(j)= tranTerm
-            //		+advTerm
-            //		-diffTerm
-            //		+srcTerm;
-
-            /*Species:*/
-            /* ∂Yᵢ/∂t = - ṁ(∂Yᵢ/∂ψ)
-             * 	    - (∂/∂ψ)(AYᵢVᵢ)
-             * 	    + (ώᵢWᵢ/ρ)  */
-            if (j == nlpts + 1) {
-                sum = ZERO;
-                for (size_t k = 1; k <= nsp; k++) {
-                    if (k != k_bath) {
-                        // diffTerm  = (YVphalf(k)*areaphalf)/dpsiav;
-                        diffTerm = (YVhalf[fluxArrayIndex][k - 1] * areahalf[fluxArrayIndex]
-                                    - YVhalf[fluxArrayIndex - 1][k - 1] * areahalf[fluxArrayIndex - 1]) / dpsiav;
-                        srcTerm = wdot(k)
-                                  * (gas->molecularWeight(k - 1)) / rho;
-                        // advTerm   = 0.0;
-//                    advTerm   = (data->Mdot*(Y(j,k)-Y(j-1,k))/dpsim);
-                        advTerm = (Mdot * (Y(j, k) - interfaceYArray[k - 1])) / dpsim;
-                        Ydot(j, k) = -advTerm
-                                     - diffTerm
-                                     + srcTerm;
-                        //    Ydot(j-1,k) = Ydot(j,k);
-
-                        //DEBUG
-                        //if(k == data->k_e){
-                        //   printf("tranTerm= %0.5e\n diffTerm= %0.5e\n srcTerm= %0.5e\n advTerm= %0.5e\n\n",
-                        //           tranTerm,         diffTerm,         srcTerm,         advTerm);
-                        //}
-
-                        sum = sum + Ydot(j, k);
-                    }
+            sum = ZERO;
+            for (size_t k = 1; k <= nsp; ++k) {
+                if (k == k_bath) continue;
+                const double leftY = atInterface ? interfaceYArray[k - 1] : Y(j - 1, k);
+                diffTerm = (YVhalf[f][k - 1] * areahalf[f]
+                          - YVhalf[f - 1][k - 1] * areahalf[f - 1]) / dpsiav;
+                srcTerm = ZERO;
+                if (frozen) {
+                    srcTerm = frozen[data->ny + k - 1];
+                } else if (data->rxn) {
+                    srcTerm = wdot(k) * gas->molecularWeight(k - 1) / rho;
                 }
-                Ydot(j, k_bath) = -sum;
-
-//                if (!data->dirichletInner){ //neumann inner BC
-//                    for (size_t k=1;k<=nsp;k++){
-//                        if (k!=k_bath){
-//                            Ydot(j-1,k) = Ydot(j,k);
-//                        }else{
-//                            Ydot(j-1,k_bath)=Ydot(j,k_bath);
-//                        }
-//                    }
-//                }
-
-                //    Ydot(j-1,k_bath)=Ydot(j,k_bath);
-
-            } else if (j == nlpts + npts - 1) {
-                sum = ZERO;
-                for (size_t k = 1; k <= nsp; k++) {
-                    if (k != k_bath) {
-//		   		 diffTerm  = (-YVmhalf(k)*areamhalf)/dpsiav;
-                        diffTerm = (YVhalf[fluxArrayIndex][k - 1] * areahalf[fluxArrayIndex]
-                                    - YVhalf[fluxArrayIndex - 1][k - 1] * areahalf[fluxArrayIndex - 1]) / dpsiav;
-                        srcTerm = wdot(k)
-                                  * (gas->molecularWeight(k - 1)) / rho;
-                        // advTerm   = (mdotIn*(Y(j,k)-Y(j-1,k))/dpsim);
-                        advTerm = (Mdot * (Y(j, k) - Y(j - 1, k)) / dpsim);
-                        Ydot(j, k) = -advTerm
-                                     - diffTerm
-                                     + srcTerm;
-                        //DEBUG
-                        //if(k == data->k_e){
-                        //   printf("tranTerm= %0.5e\n diffTerm= %0.5e\n srcTerm= %0.5e\n advTerm= %0.5e\n\n",
-                        //           tranTerm,         diffTerm,         srcTerm,         advTerm);
-                        //}
-
-                        sum = sum + Ydot(j, k);
-                    }
+                advTerm = Mdot * (Y(j, k) - leftY) / dpsim;
+                Ydot(j, k) = -advTerm - diffTerm + srcTerm;
+                sum += Ydot(j, k);
+            }
+            // Close the complete transport + chemistry derivative as before.
+            Ydot(j, k_bath) = -sum;
+            if (j == nlpts + npts - 1 && !data->dirichletOuter) {
+                for (size_t k = 1; k <= nsp; ++k) {
+                    Ydot(j + 1, k) = Ydot(j, k);
                 }
-                Ydot(j, k_bath) = -sum;
-
-                if (!data->dirichletOuter) { //neumann temperature outer BC
-                    for (size_t k = 1; k <= nsp; k++) {
-                        Ydot(j + 1, k) = Ydot(j, k);
-                    }
-                }
-            } else {
-                sum = ZERO;
-                for (size_t k = 1; k <= nsp; k++) {
-                    if (k != k_bath) {
-                        diffTerm = (YVhalf[fluxArrayIndex][k - 1] * areahalf[fluxArrayIndex]
-                                    - YVhalf[fluxArrayIndex - 1][k - 1] * areahalf[fluxArrayIndex - 1]) / dpsiav;
-                        srcTerm = wdot(k)
-                                  * (gas->molecularWeight(k - 1)) / rho;
-                        // advTerm   = (mdotIn*(Y(j,k)-Y(j-1,k))/dpsim);
-                        advTerm = (Mdot * (Y(j, k) - Y(j - 1, k)) / dpsim);
-                        Ydot(j, k) = -advTerm
-                                     - diffTerm
-                                     + srcTerm;
-                        //DEBUG
-                        //if(k == data->k_e){
-                        //   printf("tranTerm= %0.5e\n diffTerm= %0.5e\n srcTerm= %0.5e\n advTerm= %0.5e\n\n",
-                        //           tranTerm,         diffTerm,         srcTerm,         advTerm);
-                        //}
-
-                        sum = sum + Ydot(j, k);
-                    }
-                }
-                Ydot(j, k_bath) = -sum;
             }
 
             //TODO Account for constant volume case
@@ -4640,7 +4452,9 @@ void updateInterfaceCell(double* ydata, UserData data, double delta_t)
     double       Tint   = data->interfaceGasCellArr[1];
 
     const double deltaRg = Rg - Rint;
-    const double deltaRl = std::max(Rint - Rl, 1e-12);
+    const double deltaRl = Rint - Rl;
+    if (!(deltaRg > 0.0 && deltaRl > 0.0) || !std::isfinite(Tint))
+        throw std::runtime_error("invalid interface spacing or temperature");
 
     std::vector<double> Yint(nsp, 0.0);
     std::vector<double> Yg(nsp, 0.0);
@@ -4652,22 +4466,28 @@ void updateInterfaceCell(double* ydata, UserData data, double delta_t)
     std::vector<double> Xtmp(nsp, 0.0);
     std::vector<double> Ytmp(nsp, 0.0);
 
-    const int    maxIter = 50;
-    const double atolT   = 1.0e-3;
-    const double rtolT   = 1.0e-6;
-    const double relaxT  = 0.5;
+    const int    maxIter = 500;
+    const double atolQ   = 1.0e-6;  // W/m^2
+    const double rtolQ   = 1.0e-10;
     const double Tmin    = 183.0;
     const double Tmax    = 599.0;
 
+    // Start at the previous surface temperature. A zero endpoint residual
+    // denotes an unsampled bound, since an actual zero is accepted immediately.
+    Tint = std::min(std::max(Tint, Tmin), Tmax);
+    double lo = Tmin, hi = Tmax;
+    double qLo = 0.0, qHi = 0.0;
+    double searchStep = 0.1; // K
     double rho       = 0.0;
     double kG        = 0.0;
     double mdot_area = 0.0;
     double dT        = 0.0;
-    int    iter      = 0;
+    double qNet      = 0.0;
+    double qScale    = 0.0;
+    int bracketSteps = 0;
+    int iter = 1;
 
-    for (iter = 0; iter < maxIter; ++iter) {
-        Tint = std::min(std::max(Tint, Tmin), Tmax);
-
+    for (;; ++iter) {
         // -------------------------------
         // 1) Fuel mass fraction at interface (equilibrium)
         // -------------------------------
@@ -4727,56 +4547,71 @@ void updateInterfaceCell(double* ydata, UserData data, double delta_t)
 
         const double denom = std::max(1e-14, 1.0 - Yf);
         mdot_area = YV[ifuel] / denom;
+        if (!std::isfinite(mdot_area))
+            throw std::runtime_error("nonfinite interface fuel flux");
         if (mdot_area < 0.0) mdot_area = 0.0;  // evaporation only
 
-        // -------------------------------
-        // 5) Energy balance → new Tint
-        // -------------------------------
-        // Clamp Tint to CoolProp's valid range for n-heptane before calling
-        // setLiquidState so that an overshoot from the previous step cannot crash.
-        double kL;
-        try {
-            singleLiquidFuel->setLiquidState(Tint, P);
-            kL = singleLiquidFuel->calculateThermalConductivity();
-        } catch (const std::exception& e) {
-            fprintf(stderr, "[updateInterfaceCell] setLiquidState failed (Tint=%.2f): %s — skipping update\n",
-                    Tint, e.what());
-            return;
-        }
-        const double L  = heptaneLatentHeat(Tint);
-
-        const double cL = kL / deltaRl;
+        // 5) Both conductive fluxes are positive toward the interface.
+        // Evaluate the physical imbalance before changing the trial temperature.
+        singleLiquidFuel->setLiquidState(Tint, P);
+        const double cL = singleLiquidFuel->calculateThermalConductivity() / deltaRl;
         const double cG = kG / deltaRg;
-
-        double Tint_star =
-            ((cL * Tl + cG * Tg) - mdot_area * L) / (cL + cG);
-        Tint_star = std::min(std::max(Tint_star, Tmin), Tmax);
-
-        dT = std::abs(Tint_star - Tint);
-        Tint = Tint + relaxT * (Tint_star - Tint);
-
-        if (dT < atolT + rtolT * std::abs(Tint))
+        const double qL = cL * (Tl - Tint);
+        const double qG = cG * (Tg - Tint);
+        const double qEvap = mdot_area * heptaneLatentHeat(Tint);
+        qNet = qL + qG - qEvap;
+        qScale = std::max({std::abs(qL), std::abs(qG), std::abs(qEvap)});
+        if (!std::isfinite(qNet) || !(cL > 0.0 && cG > 0.0))
+            throw std::runtime_error("invalid interface energy flux or conductivity");
+        dT = std::abs(qNet) / (cL + cG); // equivalent temperature defect for logging
+        if (std::abs(qNet) <= atolQ + rtolQ * qScale)
             break;
+
+        if (qNet > 0.0) {
+            lo = Tint;
+            qLo = qNet;
+        } else {
+            hi = Tint;
+            qHi = qNet;
+        }
+
+        const bool bracketed = qLo > 0.0 && qHi < 0.0;
+        // Reaching a temperature limit or exhausting the floating-point
+        // interval does not by itself satisfy the energy balance.
+        if (iter >= maxIter || lo == hi || (bracketed && std::nextafter(lo, hi) == hi)) {
+            fprintf(stderr, "[updateInterfaceCell] iter=%d Tint=%.16g K bounds=[%.16g, %.16g] K "
+                    "qL=%.9e qG=%.9e qEvap=%.9e qNet=%.9e W/m^2\n",
+                    iter, Tint, lo, hi, qL, qG, qEvap, qNet);
+            throw std::runtime_error("interface energy balance did not converge");
+        }
+        if (!bracketed) {
+            // Expand locally until the net flux changes sign.
+            Tint = std::min(hi, std::max(lo, Tint + std::copysign(searchStep, qNet)));
+            searchStep *= 2.0;
+        } else {
+            // Interpolate the zero inside the bracket. Periodic bisection
+            // guarantees progress even when evaporation changes very steeply.
+            Tint = lo + (hi - lo) * (qLo / (qLo - qHi));
+            if (++bracketSteps % 4 == 0 || !(lo < Tint && Tint < hi))
+                Tint = lo + 0.5 * (hi - lo);
+        }
     }
 
-    if (iter == maxIter) {
-        fprintf(stderr, "[updateInterfaceCell] Tint Picard did not converge after %d iterations (dT=%.4e K)\n",
-                maxIter, dT);
-    }
+    // 6) Commit temperature, composition and mass from the same evaluation.
+    const double massLoss = mdot_area * calc_area(Rint, &data->metric) * delta_t;
+    const double newMass = data->dropletMass - massLoss;
+    if (!std::isfinite(newMass) || newMass <= 0.0)
+        throw std::runtime_error("invalid droplet mass, reduce deltaT");
 
-    // -------------------------------
-    // 6) Write back & update droplet mass (once, using last iterate)
-    // -------------------------------
     data->interfaceGasCellArr[1]    = Tint;
     data->interfaceLiquidCellArr[1] = Tint;
 
     for (size_t k=0; k<nsp; ++k)
         data->interfaceGasCellArr[k+2] = Yint[k];
 
-    const double area = calc_area(Rint, &data->metric);
-    data->dropletMass -= mdot_area * area * delta_t;
+    data->dropletMass = newMass;
 
-    const int nIter = (iter == maxIter) ? maxIter : iter + 1;
-    printf("mdot = %.6e  dM = %.6e kg  iter = %d  dT = %.4e K\n",
-           mdot_area, mdot_area * area * delta_t, nIter, dT);
+    printf("mdot = %.6e  dM = %.6e kg  iter = %d  dT = %.4e K  "
+           "qNet=%.9e W/m^2  qScale=%.9e W/m^2\n",
+           mdot_area, massLoss, iter, dT, qNet, qScale);
 }

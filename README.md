@@ -10,8 +10,8 @@ A C++ simulation code for modeling transient two-phase reactive flow in droplet 
 - Detailed chemical kinetics via [Cantera](https://cantera.org/) (ammonia + n-heptane mechanism)
 - Liquid fuel thermodynamic properties via [CoolProp](http://www.coolprop.org/)
 - BDF time integration with banded direct linear solver (SUNDIALS CVODE + LAPACK)
-- Picard iteration for the droplet-gas interface in the active time loop
-- Optional [frozen gas chemistry](#frozen-gas-chemistry) over fixed outer intervals
+- Bracketed solution of the droplet surface energy balance
+- Optional [frozen gas chemistry](#frozen-gas-chemistry) with a configurable outer interval
 - OpenMP parallelism for Cantera evaluations (thread-local gas/transport objects)
 - Adaptive grid support with isotherm-based tracking
 - Configurable geometry: planar, cylindrical, or spherical
@@ -86,6 +86,7 @@ The simulation runs until either:
 ├── NH3_NC7.xml / NH3_NC7.cti        # Chemistry mechanism
 ├── include/
 │   ├── FrozenChemistry.h # Source preparation and state checks
+│   ├── FrozenStepSchedule.h # Nominal time grid and recovery after rejected steps
 │   ├── UserData.h        # Central UserData struct, LiquidFuelProperties
 │   ├── macros.h          # Solution vector indexing macros
 │   ├── residue.h         # RHS/residual function declarations
@@ -107,9 +108,25 @@ The simulation runs until either:
 ### Computational Flow
 
 1. Load the gas and liquid profiles, build the mass coordinates and initialize CVODE with BDF, Newton and the banded direct solver.
-2. In coupled mode, advance one internal CVODE step. In frozen mode, compute the source table once and integrate the full outer interval. Both modes use `funNew`.
-3. After a successful advance, update the interface temperature, composition, mass flux and droplet mass once. Write the global history and periodic fields.
+2. In coupled mode, advance one internal CVODE step. In frozen mode, compute a fresh source table for each attempted step, advance to its endpoint and check the gas state. Both modes use `funNew`.
+3. Update the interface temperature, composition, mass flux and droplet mass once per accepted step. In frozen mode, keep the original time grid for the global history and periodic fields.
 4. Stop when the radius falls below 10% of its initial value or the requested final time is reached.
+
+### Interface energy balance
+
+For each trial surface temperature `Ts`, the solver recomputes the equilibrium composition, transport properties and evaporation flux `mdot`. With conduction positive toward the surface, the net heat flux in W/m² is
+
+```text
+qL     = kL * (Tl - Ts) / deltaRl
+qG     = kG * (Tg - Ts) / deltaRg
+qEvap  = mdot * L
+qNet   = qL + qG - qEvap
+qScale = max(abs(qL), abs(qG), abs(qEvap))
+```
+
+The search starts at the previous surface temperature and expands toward a sign change within 183–599 K. Linear interpolation and periodic bisection refine the bracket. Both modes require `abs(qNet) <= 1e-6 W/m² + 1e-10 * qScale` before committing the temperature, composition and mass loss together. If the balance cannot be satisfied, the solver reports the fluxes and stops.
+
+The `mdot` log line includes `qNet`, `qScale` and the equivalent temperature residual `dT = abs(qNet) / (kL/deltaRl + kG/deltaRg)`. These describe the local interface balance at fixed cell positions before the mass and geometry update. Run `python3 tools/test_interface.py` after building to check hot evaporation, zero evaporation and a lower bound with a nonzero residual.
 
 ### Solution Vector Layout
 
@@ -138,18 +155,23 @@ Key parameters in `input.dat`:
 | `relativeTolerance` | CVODE relative tolerance |
 | `temperatureTolerance` | Absolute tolerance for temperature |
 | `massFractionTolerance` | Absolute tolerance for species mass fractions |
-| `nSaves` | Output frequency (every N time steps) |
+| `nSaves` | Save fields every N time steps. Frozen mode counts nominal intervals, including startup. |
 | `nThreads` | Number of OpenMP threads (0 uses the runtime default) |
 | `rxn` | 0 for evaporation without reaction, 1 for gas chemistry |
-| `frozenChemistry` | 0 for coupled kinetics (also the fallback if omitted), 1 for fixed outer intervals |
-| `deltaT` | Outer interval in seconds for frozen mode |
+| `frozenChemistry` | 0 for coupled kinetics (also the fallback if omitted), 1 for frozen source terms |
+| `frozenLinearSolver` | Global CVODE linear solver in frozen mode. Choose `gmres` for matrix-free SPGMR or `banded` for the LAPACK band solver. Defaults to `banded`. |
+| `deltaT` | Full outer interval in seconds for frozen mode |
+| `initialShrinking` | First frozen interval as a fraction of `deltaT`, in (0, 1]. Defaults to 1. |
+| `frozenJacobianInterval` | In banded frozen mode, maximum number of outer steps per transport Jacobian, including its build step. Defaults to 1 (standard CVODE band differences). |
 | `dryRun` | Set to 1 to write initial conditions and exit without time integration |
 
 ## Frozen gas chemistry
 
 The branch example enables `frozenChemistry=1` with `deltaT=5e-6` s and `rxn=1`. This step size comes from the original input and still needs a convergence study. Set `frozenChemistry=0` to use the original instantaneous chemistry and `CV_ONE_STEP`. Both modes now stop at `finalTime` and save the final frame. Rerun CMake configuration so its source glob includes `src/FrozenChemistry.cpp`.
 
-For each outer interval of duration `h`, shortened at the end of the run, each worker resets an adiabatic Cantera ideal-gas constant-pressure reactor from each interior gas point's accepted state. It advances only that reactor over `h` and stores
+To resolve the startup transient, set `initialShrinking` below 1. For example, with `deltaT=1e-7` and `initialShrinking=0.1`, the nominal intervals are 10, 20, 40, 80 and then 100 ns. The nominal interval stays at `deltaT` until the last one, which ends at `finalTime`.
+
+For each attempted step of duration `h`, each worker resets an adiabatic Cantera ideal-gas constant-pressure reactor from each interior gas point's accepted state. It advances only that reactor over `h` and stores
 
 ```text
 S_T    = (T_chem    - T_n)    / h     [K/s]
@@ -158,9 +180,38 @@ S_Y[k] = (Y_chem[k] - Y_n[k]) / h     [1/s]
 
 The global solve starts from the same unmodified state. It adds these rates directly to transport throughout the interval, including all Newton and finite-difference Jacobian evaluations. The bath derivative closes the sum of all species derivatives. No chemistry is applied to the liquid, the separate interface or the outer boundary. With `rxn=0` the solver skips the reactors and still uses the selected time-stepping mode.
 
-CVODE restarts its BDF history when the source changes and may take adaptive internal steps up to the prescribed stop time. The interface uses the accepted geometry, updates once over `h`, then refreshes the radius with the new mass. The frozen treatment generally has first-order coupling accuracy. The internal tolerances alone cannot control this splitting error. This branch retains the banded Jacobian and linear solver. Restarts and local reactor integration can offset any global RHS savings.
+CVODE restarts its BDF history when the source changes and may take adaptive internal steps up to the prescribed stop time. The interface uses the accepted geometry, updates once over `h`, then refreshes the radius with the new mass. The frozen treatment generally has first-order coupling accuracy. The internal tolerances alone cannot control this splitting error.
 
-Use the spherical droplet setup with `problemType=2`, `metric=2`, `constantPressure=1`, `dPdt=0`, `adaptiveGrid=0` and `printYdot=0`. The legacy derivative dump uses a different RHS. The solver reports minimum gas mass fraction and maximum absolute sum error. Frozen mode stops for nonfinite values, species outside [0,1] by more than ten respective absolute tolerances, nonpositive mass, or interface failure. It does not clip the accepted composition or retry a failed outer step. Check the initial data and reduce `deltaT` if needed. The HRR field is still an instantaneous diagnostic at output time.
+With `frozenLinearSolver=gmres`, CVODE uses unpreconditioned SPGMR with a Krylov subspace dimension of 20 and finite-difference Jacobian-vector products. With `frozenLinearSolver=banded`, CVODE assembles and factors a band matrix using LAPACK. The choice applies to the global solve. Both options use the same cell reactors, startup ramp, error tolerances, and interface update. Coupled mode uses the banded solver.
+
+With `frozenJacobianInterval=4`, the first step builds the banded Jacobian and the next three can reuse it. The frozen source table is additive and constant within an interval, so its derivative with respect to the current solver state is zero. The transport derivatives can change as the state and interface evolve. CVODE forms and factors the Newton matrix with its current step coefficient on every linear setup. A second Jacobian request within an interval forces fresh differences, and a nonlinear convergence failure during an accepted interval forces a fresh build on the next interval. Reuse allocates one extra band matrix for the unfactored derivatives. Compare solution histories against interval 1 when choosing a reuse interval.
+
+### Recovery from mass fraction violations
+
+Frozen mode checks every gas point against `[-10*atol, 1+10*atol]` using the species or bath gas tolerance. When a finite endpoint mass fraction exceeds these bounds, the solver restores the last accepted solution and geometry, discards the cached Jacobian, recomputes the sources and restarts CVODE at the same time. Rejected attempts never update the interface, evaporate liquid or write solution frames. Accepted mass fractions are never clipped.
+
+The first retry uses 10% of the failed duration. Further failures at the same time apply the same factor, with a floor of `0.001 * deltaT` and up to three retries. If no smaller retry fits, the solver reports `STEP_REJECT` and stops. Invalid initial data, nonfinite states, invalid temperature or pressure, Cantera or CVODE failures, nonpositive droplet mass and interface failures remain fatal.
+
+After two consecutive accepted steps the duration limit doubles, up to `deltaT`. A shorter remainder lands exactly on each nominal endpoint without reducing the next limit. With `deltaT=1e-6` s, a rejected full step could therefore be replaced by 0.1, 0.1, 0.2, 0.2 and 0.4 µs. The interface advances five times and the droplet history records the original 1 µs endpoint. Field output still follows `nSaves`. Both files include the final state on termination by time or droplet radius.
+
+Each `STEP_RETRY` identifies the start time, rejected and replacement durations, gas point and species. `Y_old` is the starting mass fraction, `Y_chem` is the isolated reactor estimate `Y_old + h*S_Y` and `Y_final` is the rejected global solution. `dY_transport = Y_final - Y_chem` also includes solver error and any boundary or bath closure effects. `max_dT_K` measures the largest absolute temperature change at a single gas point during the attempt. It is a diagnostic only.
+
+### Timing and counters
+
+After each accepted frozen-chemistry step, `STEP_TIMING` reports its duration, `max_dT_K`, retry count and cost. `CUMULATIVE_TIMING` reports the running totals. Times and solver work include rejected attempts. `time` and `dt` are simulation seconds. The timing fields are wall-clock seconds. In `RUN_SUMMARY`, `outer` counts accepted steps including subdivisions, `nominal` counts completed nominal intervals and `retries` counts additional attempts.
+
+`STEP_TIMING` also gives the number of explicit Jacobian builds, cross-interval reuses and RHS calls for assembly as `jac_builds`, `jac_reuses` and `jac_rhs`. GMRES reports its linear iterations and RHS calls for Jacobian-vector products as `linear_iters` and `jv_rhs`. `RUN_SUMMARY` identifies the active `linear_solver` and totals all five counters, using `jac` for the build count.
+
+| Field | Work measured |
+| --- | --- |
+| `frozen_source_s` | Preparing the frozen source table across all reacting gas cells. Zero with `rxn=0`. |
+| `cvode_s` | Restarting CVODE and advancing the governing equations with the prepared sources. |
+| `interface_s` | Updating the droplet interface, including the geometry refreshes. |
+| `step_wall_s`, `loop_wall_s` | Elapsed wall time from the start of the step or the integration loop, including checks and solution output. |
+
+The last cumulative values for the first three fields also appear as `chemistry_s`, `global_s` and `interface_s` in `RUN_SUMMARY`, respectively.
+
+Use the spherical droplet setup with `problemType=2`, `metric=2`, `constantPressure=1`, `dPdt=0`, `adaptiveGrid=0` and `printYdot=0`. The legacy derivative dump uses a different RHS. The solver reports minimum gas mass fraction and maximum absolute sum error. The HRR field is an instantaneous diagnostic at output time.
 
 **Initial composition matters.** The supplied XML lists 74 species. With `problemType=2`, the two tabulated initial profiles set the solution. The supplied outer gas row at 850 K and 20 atm gives mass fractions 0.767084 for N2, 0.232916 for O2 and zero for NO2. Changing `mixtureComposition` alone will not add NO2 to this profile. Regenerate the profiles for a different mixture or mechanism.
 
@@ -174,6 +225,9 @@ cmake --build build -j 4
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 
+# Short interface and recovery tests on isolated, small grids
+python3 -m unittest discover -s tools -p 'test_*.py'
+
 # Short test with a shortened last interval (5 + 5 + 2 microseconds)
 python3 tools/validate_frozen.py --stage evaporation --end-time 1.2e-5 --threads 4 --out check-evap
 
@@ -185,5 +239,5 @@ python3 tools/validate_frozen.py --stage performance --end-time "$END_TIME" --dt
 
 - Evaporation compares coupled and frozen stepping with reactions disabled. Check mass, diameter squared, surface temperature and gas profiles. Expect some difference from the interface update frequency.
 - Reaction compares the coupled run against frozen runs with the requested interval, half and quarter. Inspect `summary.csv`, `max_abs_differences.csv`, and each run's `droplet.csv`, `gas.csv` and `output.dat`. The differences compare scalar histories and spatial maxima at trial times using linear interpolation of the coupled history. IDT is the first interpolated crossing of initial gas Tmax plus `--rise` (default 400 K). It is blank if no crossing is sampled. Examine the full histories for two-stage ignition.
-- Performance alternates the order of paired reacting runs, saves initial and final fields, and reports the ratio of median loop wall times over `--repeats` pairs (default 3). Compare only after confirming accuracy. `RUN_SUMMARY` separates local reactor, global CVODE and interface wall times. `rhs` and `jac_rhs` count ordinary and finite-difference global RHS evaluations separately. In coupled mode, kinetics are inside the global time. The loop total includes logging, checks and output.
+- Performance alternates the order of paired reacting runs, saves initial and final fields, and reports the ratio of median loop wall times over `--repeats` pairs (default 3). Compare only after confirming accuracy. `RUN_SUMMARY` separates local reactor, global CVODE and interface wall times. `rhs`, `jac_rhs` and `jv_rhs` count ordinary global RHS evaluations, band differences and GMRES differences, respectively. In coupled mode, kinetics are inside the global time. The loop total includes logging, checks and output.
 - `--stage all` runs the stages in order with the same base interval. The driver reports differences without prescribing scientific acceptance thresholds. Accuracy runs default to `--stride 1`, which can create large files. Increase the stride for longer runs and check temporal resolution near ignition.

@@ -8,6 +8,7 @@
 #endif
 #include "residue.h"
 #include "macros.h"
+#include <algorithm>
 #include <cmath>
 #include <stdio.h>
 #include "timing.hpp"
@@ -4451,7 +4452,9 @@ void updateInterfaceCell(double* ydata, UserData data, double delta_t)
     double       Tint   = data->interfaceGasCellArr[1];
 
     const double deltaRg = Rg - Rint;
-    const double deltaRl = std::max(Rint - Rl, 1e-12);
+    const double deltaRl = Rint - Rl;
+    if (!(deltaRg > 0.0 && deltaRl > 0.0) || !std::isfinite(Tint))
+        throw std::runtime_error("invalid interface spacing or temperature");
 
     std::vector<double> Yint(nsp, 0.0);
     std::vector<double> Yg(nsp, 0.0);
@@ -4463,22 +4466,28 @@ void updateInterfaceCell(double* ydata, UserData data, double delta_t)
     std::vector<double> Xtmp(nsp, 0.0);
     std::vector<double> Ytmp(nsp, 0.0);
 
-    const int    maxIter = 50;
-    const double atolT   = 1.0e-3;
-    const double rtolT   = 1.0e-6;
-    const double relaxT  = 0.5;
+    const int    maxIter = 500;
+    const double atolQ   = 1.0e-6;  // W/m^2
+    const double rtolQ   = 1.0e-10;
     const double Tmin    = 183.0;
     const double Tmax    = 599.0;
 
+    // Start at the previous surface temperature. A zero endpoint residual
+    // denotes an unsampled bound, since an actual zero is accepted immediately.
+    Tint = std::min(std::max(Tint, Tmin), Tmax);
+    double lo = Tmin, hi = Tmax;
+    double qLo = 0.0, qHi = 0.0;
+    double searchStep = 0.1; // K
     double rho       = 0.0;
     double kG        = 0.0;
     double mdot_area = 0.0;
     double dT        = 0.0;
-    int    iter      = 0;
+    double qNet      = 0.0;
+    double qScale    = 0.0;
+    int bracketSteps = 0;
+    int iter = 1;
 
-    for (iter = 0; iter < maxIter; ++iter) {
-        Tint = std::min(std::max(Tint, Tmin), Tmax);
-
+    for (;; ++iter) {
         // -------------------------------
         // 1) Fuel mass fraction at interface (equilibrium)
         // -------------------------------
@@ -4538,64 +4547,71 @@ void updateInterfaceCell(double* ydata, UserData data, double delta_t)
 
         const double denom = std::max(1e-14, 1.0 - Yf);
         mdot_area = YV[ifuel] / denom;
+        if (!std::isfinite(mdot_area))
+            throw std::runtime_error("nonfinite interface fuel flux");
         if (mdot_area < 0.0) mdot_area = 0.0;  // evaporation only
 
-        // -------------------------------
-        // 5) Energy balance → new Tint
-        // -------------------------------
-        // Clamp Tint to CoolProp's valid range for n-heptane before calling
-        // setLiquidState so that an overshoot from the previous step cannot crash.
-        double kL;
-        try {
-            singleLiquidFuel->setLiquidState(Tint, P);
-            kL = singleLiquidFuel->calculateThermalConductivity();
-        } catch (const std::exception& e) {
-            if (data->frozenChemistry) throw;
-            fprintf(stderr, "[updateInterfaceCell] setLiquidState failed (Tint=%.2f): %s — skipping update\n",
-                    Tint, e.what());
-            return;
-        }
-        const double L  = heptaneLatentHeat(Tint);
-
-        const double cL = kL / deltaRl;
+        // 5) Both conductive fluxes are positive toward the interface.
+        // Evaluate the physical imbalance before changing the trial temperature.
+        singleLiquidFuel->setLiquidState(Tint, P);
+        const double cL = singleLiquidFuel->calculateThermalConductivity() / deltaRl;
         const double cG = kG / deltaRg;
-
-        double Tint_star =
-            ((cL * Tl + cG * Tg) - mdot_area * L) / (cL + cG);
-        Tint_star = std::min(std::max(Tint_star, Tmin), Tmax);
-
-        dT = std::abs(Tint_star - Tint);
-        Tint = Tint + relaxT * (Tint_star - Tint);
-
-        if (dT < atolT + rtolT * std::abs(Tint))
+        const double qL = cL * (Tl - Tint);
+        const double qG = cG * (Tg - Tint);
+        const double qEvap = mdot_area * heptaneLatentHeat(Tint);
+        qNet = qL + qG - qEvap;
+        qScale = std::max({std::abs(qL), std::abs(qG), std::abs(qEvap)});
+        if (!std::isfinite(qNet) || !(cL > 0.0 && cG > 0.0))
+            throw std::runtime_error("invalid interface energy flux or conductivity");
+        dT = std::abs(qNet) / (cL + cG); // equivalent temperature defect for logging
+        if (std::abs(qNet) <= atolQ + rtolQ * qScale)
             break;
-    }
 
-    if (iter == maxIter) {
-        fprintf(stderr, "[updateInterfaceCell] Tint Picard did not converge after %d iterations (dT=%.4e K)\n",
-                maxIter, dT);
-        if (data->frozenChemistry) {
-            throw std::runtime_error("interface failed to converge, reduce deltaT");
+        if (qNet > 0.0) {
+            lo = Tint;
+            qLo = qNet;
+        } else {
+            hi = Tint;
+            qHi = qNet;
+        }
+
+        const bool bracketed = qLo > 0.0 && qHi < 0.0;
+        // Reaching a temperature limit or exhausting the floating-point
+        // interval does not by itself satisfy the energy balance.
+        if (iter >= maxIter || lo == hi || (bracketed && std::nextafter(lo, hi) == hi)) {
+            fprintf(stderr, "[updateInterfaceCell] iter=%d Tint=%.16g K bounds=[%.16g, %.16g] K "
+                    "qL=%.9e qG=%.9e qEvap=%.9e qNet=%.9e W/m^2\n",
+                    iter, Tint, lo, hi, qL, qG, qEvap, qNet);
+            throw std::runtime_error("interface energy balance did not converge");
+        }
+        if (!bracketed) {
+            // Expand locally until the net flux changes sign.
+            Tint = std::min(hi, std::max(lo, Tint + std::copysign(searchStep, qNet)));
+            searchStep *= 2.0;
+        } else {
+            // Interpolate the zero inside the bracket. Periodic bisection
+            // guarantees progress even when evaporation changes very steeply.
+            Tint = lo + (hi - lo) * (qLo / (qLo - qHi));
+            if (++bracketSteps % 4 == 0 || !(lo < Tint && Tint < hi))
+                Tint = lo + 0.5 * (hi - lo);
         }
     }
 
-    // -------------------------------
-    // 6) Write back & update droplet mass (once, using last iterate)
-    // -------------------------------
+    // 6) Commit temperature, composition and mass from the same evaluation.
+    const double massLoss = mdot_area * calc_area(Rint, &data->metric) * delta_t;
+    const double newMass = data->dropletMass - massLoss;
+    if (!std::isfinite(newMass) || newMass <= 0.0)
+        throw std::runtime_error("invalid droplet mass, reduce deltaT");
+
     data->interfaceGasCellArr[1]    = Tint;
     data->interfaceLiquidCellArr[1] = Tint;
 
     for (size_t k=0; k<nsp; ++k)
         data->interfaceGasCellArr[k+2] = Yint[k];
 
-    const double area = calc_area(Rint, &data->metric);
-    const double newMass = data->dropletMass - mdot_area * area * delta_t;
-    if (data->frozenChemistry && (!std::isfinite(newMass) || newMass <= 0.0)) {
-        throw std::runtime_error("invalid droplet mass, reduce deltaT");
-    }
     data->dropletMass = newMass;
 
-    const int nIter = (iter == maxIter) ? maxIter : iter + 1;
-    printf("mdot = %.6e  dM = %.6e kg  iter = %d  dT = %.4e K\n",
-           mdot_area, mdot_area * area * delta_t, nIter, dT);
+    printf("mdot = %.6e  dM = %.6e kg  iter = %d  dT = %.4e K  "
+           "qNet=%.9e W/m^2  qScale=%.9e W/m^2\n",
+           mdot_area, massLoss, iter, dT, qNet, qScale);
 }

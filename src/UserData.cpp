@@ -428,6 +428,26 @@ UserData allocateUserData(FILE *input){
             printf("Frozen chemistry requires deltaT > 0 and finalTime >= 0.\n");
             return NULL;
         }
+        parseNumber<double>(input, "initialShrinking", MAXBUFLEN, &data->initialShrinking);
+        if (!(data->initialShrinking > 0.0 && data->initialShrinking <= 1.0)) {
+            printf("initialShrinking must be in (0, 1].\n");
+            return NULL;
+        }
+        char solver[MAXBUFLEN] = "";
+        if (parseNumber<char>(input, "frozenLinearSolver", MAXBUFLEN, solver) == 0) {
+            data->frozenGmres = std::strcmp(solver, "gmres") == 0;
+            if (!data->frozenGmres && std::strcmp(solver, "banded") != 0) {
+                printf("frozenLinearSolver must be gmres or banded.\n");
+                return NULL;
+            }
+        }
+        if (!data->frozenGmres) {
+            parseNumber<int>(input, "frozenJacobianInterval", MAXBUFLEN, &data->frozenJacobianInterval);
+            if (data->frozenJacobianInterval < 1) {
+                printf("frozenJacobianInterval must be at least 1.\n");
+                return NULL;
+            }
+        }
         if (!data->constantPressure || data->dPdt != 0.0 || data->adaptiveGrid ||
             data->metric != 2 || data->npts < 3 || data->nlpts < 2) {
             printf("Frozen mode requires constantPressure=1, dPdt=0, adaptiveGrid=0, "
@@ -1138,8 +1158,12 @@ void setSaneDefaults(UserData data){
 	data->dropII=0;
 	data->rxn=0;
     data->frozenChemistry = 0;
+    data->frozenGmres = false;
+    data->frozenJacobianInterval = 1;
+    data->frozenJacobian = nullptr;
     data->frozenSources = nullptr;
     data->deltaT=1.0e-4;
+    data->initialShrinking = 1.0;
     data->flagSolveInterfaceProblem= true;
 }
 

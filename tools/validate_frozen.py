@@ -34,7 +34,7 @@ def read_profiles(path, nl, ng, fuel, reacting):
         names = next(stream).split()
         if names[:2] != ["#psi", "time(s)"] or names[-1] != "HRR(W/m3)":
             raise ValueError(f"Unexpected header in {path}")
-        tracked = {name: names.index(name) for name in (fuel, "O2", "OH", "HO2", "H2O2", "NO2")
+        tracked = {name: names.index(name) for name in (fuel, "O2", "OH", "HO2", "H2O2", "NO2", "C7H14O")
                    if name in names[5:-2]}
         i = 0
         for line in stream:
@@ -109,22 +109,57 @@ def run(args, cfg, label, rxn, frozen, dt, stride, timed=False):
         result = subprocess.run([str(args.exe)], cwd=folder, stdout=output, stderr=subprocess.STDOUT)
     if result.returncode:
         raise RuntimeError(f"{label} failed, see {log}")
+    summary = None
+    accepted = retries = 0
     with log.open() as stream:
-        summary = next((s for s in stream if s.startswith("RUN_SUMMARY ")), None)
+        for line in stream:
+            if line.startswith("STEP_RETRY "):
+                retries += 1
+            elif line.startswith("STEP_TIMING "):
+                accepted += 1
+            elif line.startswith("RUN_SUMMARY "):
+                summary = line
+                break
     if summary is None:
         raise ValueError(f"Missing RUN_SUMMARY in {log}. Rebuild this branch.")
     stats = dict(item.split("=", 1) for item in summary.split()[1:])
+    # Older executables used one accepted step per nominal interval.
+    stats.setdefault("nominal", stats["outer"])
+    stats.setdefault("retries", "0")
     if stats["mode"] != ("frozen" if frozen else "coupled") or int(stats["rxn"]) != rxn:
         raise ValueError(f"Mode mismatch in {log}")
+    expected_solver = inputs.get("frozenLinearSolver", "banded") if frozen else "banded"
+    if stats.get("linear_solver", "banded") != expected_solver:
+        raise ValueError(f"Expected the {expected_solver} linear solver in {log}")
     if not math.isclose(float(stats["time"]), args.end_time, rel_tol=1.e-12):
         raise ValueError(f"{label} ended early. Use a common end time before droplet depletion.")
-    if frozen:
-        expected = math.ceil((1. - 16 * sys.float_info.epsilon) * args.end_time / dt)
-        if int(stats["outer"]) != max(expected, 1):
-            raise ValueError(f"Unexpected number of frozen intervals in {log}")
     drop = read_drop(folder / "dropletGlobalOuput.dat")
     frames = read_profiles(folder / "output.dat", int(cfg["liquidBasePts"]),
                            int(cfg["gasBasePts"]), cfg["dropletComposition"], rxn)
+    if frozen:
+        if int(stats["outer"]) != accepted or int(stats["retries"]) != retries:
+            raise ValueError(f"Inconsistent accepted step or retry count in {log}")
+        cutoff = args.end_time - 16 * sys.float_info.epsilon * args.end_time
+        startup_end = 0.0
+        startup = []
+        h = dt * float(inputs.get("initialShrinking", 1.0))
+        while h < dt and startup_end < cutoff:
+            startup_end += h
+            startup.append(startup_end)
+            h *= 2
+        expected = len(startup) + max(0, math.ceil((cutoff - startup_end) / dt))
+        if (int(stats["nominal"]) != expected or accepted < expected or
+                (not retries and accepted != expected)):
+            raise ValueError(f"Unexpected number of nominal or accepted intervals in {log}")
+        # The droplet and field files retain the nominal grid during recovery.
+        if len(drop) != expected + 1 or len(frames) != 2 + (expected - 1) // stride:
+            raise ValueError(f"Unexpected number of output times in {folder}")
+        for i in range(1, expected):
+            t = startup[i-1] if i <= len(startup) else startup_end + (i-len(startup)) * dt
+            if not math.isclose(drop[i]["time"], t, rel_tol=1.e-6):
+                raise ValueError(f"Unexpected droplet time at interval {i} in {folder}")
+            if i % stride == 0 and not math.isclose(frames[i//stride]["time"], t, rel_tol=1.e-6):
+                raise ValueError(f"Unexpected field time at interval {i} in {folder}")
     for rows in (drop, frames):
         if rows[0]["time"] != 0 or not math.isclose(rows[-1]["time"], args.end_time, rel_tol=1.e-6):
             raise ValueError(f"Incomplete time coverage in {folder}")

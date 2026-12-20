@@ -47,6 +47,11 @@ public:
     }
 };
 
+// CoolPropTools.h defines thread_local as GNU __thread, which cannot
+// destroy a unique_ptr. Restore the C++11 keyword for this object.
+#ifdef thread_local
+#undef thread_local
+#endif
 thread_local std::unique_ptr<CellReactor> worker;
 
 } // namespace
@@ -100,29 +105,44 @@ void prepareFrozenSources(UserData data, const double* y, double dt,
     data->frozenSources = sources.data();
 }
 
-void checkFrozenState(UserData data, const double* y) {
+FrozenStateCheck checkFrozenState(UserData data, const double* y, const double* previous) {
+    FrozenStateCheck result;
     double minY = 1.0, maxSumError = 0.0;
     for (size_t i = 0; i < data->npts; ++i) {
-        const double* row = y + (data->nlpts + i) * data->nvar;
+        const size_t base = (data->nlpts + i) * data->nvar;
+        const double* row = y + base;
         if (!std::isfinite(row[data->nt]) || row[data->nt] <= 0.0 ||
             !std::isfinite(row[data->np]) || row[data->np] <= 0.0) {
             throw std::runtime_error("invalid gas temperature or pressure");
+        }
+        if (previous) {
+            const double change = std::abs(row[data->nt] - previous[base + data->nt]);
+            result.maxDeltaT = std::max(result.maxDeltaT, change);
         }
         double sum = 0.0;
         for (size_t k = 0; k < data->nsp; ++k) {
             const double value = row[data->ny + k];
             const double atol = k + 1 == data->k_bath
                               ? data->bathGasTolerance : data->massFractionTolerance;
-            if (!std::isfinite(value) || value < -10.0 * atol || value > 1.0 + 10.0 * atol) {
+            const bool outside = value < -10.0 * atol || value > 1.0 + 10.0 * atol;
+            if (!std::isfinite(value) || (!previous && outside)) {
                 std::ostringstream msg;
                 msg << "gas point " << i + 1 << ", Y(" << gas->speciesName(k)
-                    << ")=" << value << " out of bounds. Check initial data or reduce deltaT.";
+                    << ")=" << value << (previous ? " is nonfinite" : " out of bounds in initial data");
                 throw std::runtime_error(msg.str());
+            }
+            // Finish scanning so a nonfinite value elsewhere takes precedence.
+            if (outside && !result.badPoint) {
+                result.badPoint = i + 1;
+                result.badSpecies = k;
             }
             minY = std::min(minY, value);
             sum += value;
         }
         maxSumError = std::max(maxSumError, std::abs(sum - 1.0));
     }
-    printf("Gas composition: minY=%.6e maxAbsSumYMinusOne=%.6e\n", minY, maxSumError);
+    if (!result.badPoint) {
+        printf("Gas composition: minY=%.6e maxAbsSumYMinusOne=%.6e\n", minY, maxSumError);
+    }
+    return result;
 }

@@ -12,7 +12,8 @@ transportModel=Mix		#Transport model
 mixtureComposition=NO2:0.1,O2:20.586,N2:77.443	#Mole Fractions!
 dropletComposition=NC7H16
 rxn=1
-frozenChemistry=1        #1=freeze Cantera increments over deltaT, 0=coupled CV_ONE_STEP
+frozenChemistry=1        #1=freeze Cantera sources over each outer interval, 0=coupled CV_ONE_STEP
+frozenLinearSolver=banded  #banded or gmres (matrix-free)
 metric=2			#0=planar,1=cylindrical,2=spherical
 ignTime=9e-04			#Time over which energy is supplied in seconds
 QDot=0.0			#Power supplied in units of W/m3
@@ -48,6 +49,8 @@ massFractionTolerance=1e-09
 bathGasTolerance=1e-06
 finalTime=1.0			#in seconds
 deltaT=5.0e-6
+initialShrinking=1.0    #first frozen interval as a fraction of deltaT
+frozenJacobianInterval=1  #maximum frozen outer steps per transport Jacobian
 setConstraints=0
 suppressAlg=0
 nThreads=0
